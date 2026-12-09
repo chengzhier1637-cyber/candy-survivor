@@ -521,6 +521,9 @@
       .modal p{ margin:6px 0; font-size:14.5px; line-height:1.6; color:var(--ink-soft); }
       .modal .m-stars{ font-size:38px; color:var(--gold); letter-spacing:6px; margin:6px 0 2px; text-shadow:0 2px 0 rgba(0,0,0,.15); }
       .modal .m-stars .off{ color:#D8C9A8; }
+      .modal .m-stars span{ display:inline-block; }
+      .modal .m-stars span.land{ animation:star-land .38s cubic-bezier(.2,1.6,.4,1); }
+      @keyframes star-land{ 0%{ transform:scale(.3) translateY(-14px); opacity:0; } 100%{ transform:scale(1) translateY(0); opacity:1; } }
       .modal .m-stats{ font-size:14px; color:var(--ink); font-weight:700; line-height:1.8; }
       .modal .m-btns{ display:flex; gap:10px; margin-top:16px; }
       .modal .m-btns button{
@@ -1527,10 +1530,179 @@ function beep(freq, dur, type, vol, when){
     o.start(t); o.stop(t + dur);
   }catch(e){}
 }
-const sndBite = ()=> beep(520 + Math.random()*160, 0.07, "square", 0.035);
+/* ---- 合成音色小引擎（全部 WebAudio 现场合成，无音频文件，单文件部署不受影响） ----
+   tone：带衰减的正弦/三角音；noiseHit：滤波噪声（咔哒/冰裂/唰都靠它）。
+   全局声音上限 MAX_VOICES，高速派发时新音直接跳过，绝不叠爆/削波；
+   所有入口先查 save.sound，关声即全静（正在响的短音本身都 <0.2 秒）。 */
+const MAX_VOICES = 10;
+let _voiceSpans = []; /* 已排期声音的 {s,e} 时间窗：新音只看“与它同时响的声音数”，
+   八音盒那种前后错开的旋律不会被误杀，8x 连吃那种真叠音才会被限流 */
+let _noiseBuf = null;
+function _voiceRoom(c, start, dur, force){
+  const now = c.currentTime;
+  _voiceSpans = _voiceSpans.filter(v => v.e > now - 1);
+  const end = start + dur;
+  let n = 0;
+  for(const v of _voiceSpans) if(v.s < end && v.e > start) n++;
+  if(n >= MAX_VOICES && !force) return false; /* 机制音/星星/风铃带 priority：再忙也不许被连吃音挤掉 */
+  _voiceSpans.push({ s:start, e:end });
+  return true;
+}
+function acRaw(){
+  try{
+    if(!audioCtx) audioCtx = new (window.AudioContext||window.webkitAudioContext)();
+    return audioCtx;
+  }catch(e){ return null; }
+}
+function tone(freq, opt){
+  if(!save.sound) return;
+  opt = opt || {};
+  const c = acRaw(); if(!c) return;
+  if(c.state === "suspended") c.resume();
+  const t = c.currentTime + (opt.when||0);
+  const v = opt.vol || 0.04, d = opt.dur || 0.15;
+  if(!_voiceRoom(c, t, d + 0.05, opt.priority)) return;
+  const o = c.createOscillator(), g = c.createGain();
+  o.type = opt.type || "sine";
+  o.frequency.setValueAtTime(freq, t);
+  if(opt.slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, opt.slideTo), t + (opt.dur||0.15));
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(v, t + (opt.attack || 0.008));
+  g.gain.exponentialRampToValueAtTime(0.0001, t + d);
+  o.connect(g); g.connect(c.destination);
+  o.start(t); o.stop(t + d + 0.05);
+}
+function noiseHit(opt){
+  if(!save.sound) return;
+  opt = opt || {};
+  const c = acRaw(); if(!c) return;
+  if(c.state === "suspended") c.resume();
+  if(!_voiceRoom(c, c.currentTime + (opt.when||0), (opt.dur || 0.12) + 0.05, opt.priority)) return;
+  if(!_noiseBuf){
+    _noiseBuf = c.createBuffer(1, Math.floor(c.sampleRate * 0.5), c.sampleRate);
+    const d = _noiseBuf.getChannelData(0);
+    for(let i = 0; i < d.length; i++) d[i] = Math.random()*2 - 1;
+  }
+  const t = c.currentTime + (opt.when||0);
+  const src = c.createBufferSource(); src.buffer = _noiseBuf; src.loop = true;
+  const f = c.createBiquadFilter();
+  f.type = opt.ftype || "bandpass";
+  f.frequency.setValueAtTime(opt.freq || 2000, t);
+  if(opt.slideTo) f.frequency.exponentialRampToValueAtTime(opt.slideTo, t + (opt.dur||0.15));
+  f.Q.value = opt.q || 1;
+  const g = c.createGain();
+  const v = opt.vol || 0.03, dur = opt.dur || 0.12;
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(v, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(f); f.connect(g); g.connect(c.destination);
+  src.start(t); src.stop(t + dur + 0.05);
+}
+/* 1) 连吃音阶：搬走一块一个轻轻的“啵”，0.9 秒内连续搬就沿 C 大调五声音阶
+   一格一格往上爬（两组八度封顶后停在最高音）；断档 >0.9 秒回到起点。
+   高速（8x 收尾）时 45ms 内只出一声、音高照爬，连成一串上行琶音，不叠音。 */
+const PENTA = [0, 2, 4, 7, 9, 12, 14, 16, 19, 21, 24];
+let comboIdx = 0, lastPopAt = 0, lastPopSoundAt = 0;
+const sndBite = ()=>{
+  const now = performance.now();
+  if(now - lastPopAt > 900) comboIdx = 0;
+  lastPopAt = now;
+  const step = PENTA[Math.min(comboIdx, PENTA.length - 1)];
+  comboIdx = Math.min(comboIdx + 1, PENTA.length - 1);
+  if(now - lastPopSoundAt < 45) return;
+  lastPopSoundAt = now;
+  const f = 523.25 * Math.pow(2, step / 12);
+  tone(f, { dur:0.14, type:"sine", vol:0.045 });
+  tone(f * 2, { dur:0.09, type:"sine", vol:0.012 });
+};
 const sndPop  = ()=> beep(880, 0.09, "sine", 0.05);
 const sndBad  = ()=> beep(160, 0.18, "sawtooth", 0.05);
-const sndWin  = ()=> [523,659,784,1046].forEach((f,i)=> beep(f, 0.22, "triangle", 0.07, i*0.13));
+/* 2) 通关八音盒：原创的温柔小旋律（C 大调，三角波 + 高八度泛音，快衰减） */
+const sndWin  = ()=>{
+  const mel = [523.25, 659.25, 783.99, 1046.50, 783.99, 659.25, 587.33, 659.25, 523.25];
+  mel.forEach((f, i)=>{
+    tone(f, { when:i * 0.17, dur:0.55, type:"triangle", vol:0.05 });
+    tone(f * 2, { when:i * 0.17, dur:0.30, type:"sine", vol:0.012 });
+  });
+};
+/* 星星逐颗落的“叮”：第 1 < 第 2 < 第 3 颗，第 3 颗多一串小闪烁音 */
+const sndStar = (i)=>{
+  const f = [1318.51, 1567.98, 2093.00][Math.min(i, 2)];
+  tone(f, { dur:0.50, type:"sine", vol:0.05, priority:true });
+  tone(f * 1.5, { dur:0.35, type:"sine", vol:0.013, priority:true });
+  if(i >= 2){
+    tone(2637.02, { when:0.07, dur:0.60, type:"sine", vol:0.020, priority:true });
+    tone(3135.96, { when:0.15, dur:0.65, type:"sine", vol:0.013, priority:true });
+  }
+};
+/* 3) 开店风铃：2–3 颗高音小铃错开轻响、长衰减。还没等到第一次手势时
+   AudioContext 被浏览器挂起——先记下，手势一到立刻补响这一声，不丢。 */
+let chimeDeferred = false;
+function sndChime(vol){
+  if(!save.sound) return;
+  const c = acRaw(); if(!c) return;
+  if(c.state === "suspended"){
+    if(!chimeDeferred){
+      chimeDeferred = true;
+      window.addEventListener("pointerdown", function h(){
+        window.removeEventListener("pointerdown", h);
+        chimeDeferred = false;
+        sndChime(vol);
+      });
+    }
+    return;
+  }
+  const v = vol || 0.028;
+  tone(2093.00, { dur:1.6, type:"sine", vol:v, priority:true });
+  tone(2637.02, { when:0.09, dur:1.9, type:"sine", vol:v * 0.8, priority:true });
+  tone(3135.96, { when:0.19, dur:2.2, type:"sine", vol:v * 0.55, priority:true });
+}
+/* 环境风铃：25–45 秒随机才飘一声，音量极低，只在首页/对局看得见时；
+   没有背景音乐，就这一声小店门口的风。 */
+let nextAmbienceAt = performance.now() + 25000 + Math.random() * 20000;
+setInterval(()=>{
+  if(!save.sound) return;
+  const now = performance.now();
+  if(now < nextAmbienceAt) return;
+  nextAmbienceAt = now + 25000 + Math.random() * 20000;
+  if(document.hidden) return;
+  const vis = el => !!el && el.getClientRects().length > 0;
+  if(vis($("homeScreen")) || vis($("gameScreen"))) sndChime(0.011);
+}, 4000);
+/* 4) 机制专属音 */
+const sndUnlock = ()=>{ /* 锁打开：金属“咔哒” + 钥匙轻晃两下细响 */
+  noiseHit({ dur:0.05, freq:2600, q:2, vol:0.05, priority:true });
+  tone(190, { dur:0.06, type:"square", vol:0.018, priority:true });
+  tone(3520, { when:0.07, dur:0.12, type:"sine", vol:0.016, priority:true });
+  tone(4186, { when:0.15, dur:0.16, type:"sine", vol:0.012, priority:true });
+};
+const sndIce = ()=>{ /* 结霜碎开：2–3 下细碎冰裂 */
+  [0, 0.05, 0.11].forEach((w, i)=> noiseHit({ when:w, dur:0.035, freq:5200 + i * 700 + Math.random() * 400, q:6, vol:0.026, priority:true }));
+};
+const sndReveal = ()=>{ /* 惊喜盒揭晓：“啵” + 三音小星光琶音 */
+  tone(740, { dur:0.10, type:"sine", vol:0.05, slideTo:1180, priority:true });
+  [1046.50, 1318.51, 1567.98].forEach((f, i)=> tone(f, { when:0.06 + i * 0.06, dur:0.30, type:"sine", vol:0.024, priority:true }));
+};
+const sndThunk = (final)=>{ /* 大货箱被咬：闷闷的木头“笃”；最后一口碎开时亮一点 */
+  tone(165, { dur:0.10, type:"sine", vol:0.075, slideTo:82, priority:true });
+  noiseHit({ dur:0.05, freq:420, ftype:"lowpass", vol:0.030, priority:true });
+  if(final){
+    noiseHit({ when:0.02, dur:0.09, freq:2400, q:1.5, vol:0.034, priority:true });
+    tone(392, { when:0.02, dur:0.22, type:"triangle", vol:0.028, priority:true });
+  }
+};
+const sndSweep = ()=> noiseHit({ dur:0.18, freq:750, slideTo:2100, q:1.2, vol:0.036, priority:true }); /* 清洁小队扫网：一声轻“唰” */
+/* 结霜化开的那一刻（同色搬够 thawNeed）：每只结霜箱只响一次冰裂 */
+const thawSndSeen = new Set();
+function checkThawSnd(color){
+  const eaten = G.colorEaten[color] || 0;
+  if(!eaten) return;
+  const scan = (id, need)=>{
+    if(need && eaten >= need && !thawSndSeen.has(id)){ thawSndSeen.add(id); sndIce(); }
+  };
+  for(const colArr of G.cols) for(const b of colArr) scan("tray" + b.id, b.thawNeed);
+  for(const s of G.slots) if(s) scan("slot" + s.boxId, s.thawNeed);
+}
 
 /* ---------------- 游戏状态 ---------------- */
 const G = {
@@ -1630,6 +1802,8 @@ function loadLevel(lv){
   G.hintChain = null; G.hintMarks = null; G.moves = 0; G.tutorialStep = (lv===1 ? 0 : 99);
   G.startTime = Date.now(); G.elapsed = 0;
   flipSeen = new Set(); /* 惊喜盒揭晓动画按关重置 */
+  thawSndSeen.clear(); /* 结霜冰裂音按关重置 */
+  comboIdx = 0; lastPopAt = 0; /* 连吃音阶每关从起点开始 */
   if(typeof cancelSimAd === "function") cancelSimAd();
   $("speedAdModal").classList.remove("show");
   $("simAdModal").classList.remove("show");
@@ -1974,7 +2148,7 @@ function renderTray(){
         });
         if(box.chain) trayChainEls.push({ id: box.chain, el });
         /* 惊喜盒第一次挪到前排 = 揭晓：翻面动画只播这一次 */
-        if(isFront && box.mystery && !flipSeen.has(box.id)){ el.classList.add("mystery-flip"); flipSeen.add(box.id); }
+        if(isFront && box.mystery && !flipSeen.has(box.id)){ el.classList.add("mystery-flip"); flipSeen.add(box.id); sndReveal(); }
         if(isFront){
           el.setAttribute("role","button");
           el.setAttribute("tabindex","0");
@@ -2234,6 +2408,7 @@ function unlockOneLock(){
     for(const b of colArr){
       if(b.locked){
         b.locked = false;
+        sndUnlock();
         showToast("咔哒，锁开了！ " + G.colors[b.color].n + "货箱可以取了", 2600);
         setTip("咔哒，锁开了！继续从外往里慢慢搬。", "good");
         renderTray();
@@ -2514,6 +2689,7 @@ function eatCellByTool(i){
   if(G.eaten[i]) return;
   G.eaten[i] = 1; G.eatenTotal++;
   G.colorEaten[color] = (G.colorEaten[color]||0) + 1;
+  checkThawSnd(color);
   if(G.keyCells.has(i)) unlockOneLock();
   decrementObligation(color);
 }
@@ -2758,7 +2934,8 @@ function onWin(){
   if(stars > prev){ save.stars[G.level] = stars; persist(); }
   const secs = Math.floor(G.elapsed);
   const mm = Math.floor(secs/60), ss = secs % 60;
-  $("winStars").innerHTML = [1,2,3].map(i => '<span class="' + (i<=stars ? "" : "off") + '">' + starSVG(i<=stars) + '</span>').join("");
+  /* 星星先全灭着，弹窗出来后逐颗落下（见下方 setTimeout），每颗配一声渐高的“叮” */
+  $("winStars").innerHTML = [1,2,3].map(() => '<span class="off">' + starSVG(false) + '</span>').join("");
   $("winStats").innerHTML =
     "第 " + G.level + " 关 · " + LEVEL_META[G.level-1].name + "<br>" +
     "共搬走 " + G.total + " 块 · 用时 " + mm + ":" + String(ss).padStart(2,"0") + "<br>" +
@@ -2766,7 +2943,18 @@ function onWin(){
   const nextBtn = $("winNextBtn");
   if(G.level >= 20){ nextBtn.textContent = "返回首页"; }
   else nextBtn.textContent = "下一幅 ›";
-  setTimeout(()=> $("winModal").classList.add("show"), 700);
+  setTimeout(()=>{
+    $("winModal").classList.add("show");
+    /* 星星逐颗落：落一颗响一声“叮”，音调逐颗升高，第 3 颗带小闪烁音 */
+    for(let i = 1; i <= stars; i++){
+      setTimeout(()=>{
+        if(!$("winModal").classList.contains("show")) return;
+        const sp = $("winStars").children[i - 1];
+        if(sp){ sp.classList.remove("off"); sp.innerHTML = starSVG(true); sp.classList.add("land"); }
+        sndStar(i - 1);
+      }, 200 + (i - 1) * 320);
+    }
+  }, 700);
 }
 $("winMenuBtn").addEventListener("click", ()=>{ $("winModal").classList.remove("show"); showHome(); });
 $("winNextBtn").addEventListener("click", ()=>{
@@ -2944,7 +3132,7 @@ function updateMovers(dt){
             G.spiderHp--;
             a.ate = true;
             a.slot.eaten++;
-            sndBite();
+            sndSweep();
             for(let p=0;p<7;p++){
               G.particles.push({ x:a.x, y:a.y, vx:(Math.random()-0.5)*2.4, vy:(Math.random()-0.9)*2.4, life:0.45, color:"#E8E8E8" });
             }
@@ -2964,7 +3152,7 @@ function updateMovers(dt){
             a.ate = true;
             a.slot.eaten++;
             G.colorEaten[a.color] = (G.colorEaten[a.color]||0) + 1;
-            sndBite();
+            sndThunk(G.big.hp <= 0);
             for(let p=0;p<7;p++){
               G.particles.push({ x:a.x, y:a.y, vx:(Math.random()-0.5)*2.4, vy:(Math.random()-0.9)*2.4, life:0.45, color:G.colors[a.color].c });
             }
@@ -2983,6 +3171,7 @@ function updateMovers(dt){
           a.slot.eaten++;
           G.colorEaten[a.color] = (G.colorEaten[a.color]||0) + 1;
           sndBite();
+          checkThawSnd(a.color);
           for(let p=0;p<7;p++){
             G.particles.push({ x:a.x, y:a.y, vx:(Math.random()-0.5)*2.4, vy:(Math.random()-0.9)*2.4, life:0.45, color:G.colors[a.color].c });
           }
@@ -3917,7 +4106,8 @@ function simulateLevel(lv){
 
 /* 调试钩子（供自动化验证可解性） */
 window.__shopgame = { G, PALETTE, GRID_ROWS, buildGrid, computeDefs, getLevel, simulateTray, levelInfo, simulateLevel, loadLevel, findTarget, findTargetInfo, cellExposed, inFlightColor, showHome, showLevels, nextLevelToPlay, isUnlocked, levelState, levelThumbURL,
-  save, TEACH_CARDS, teachIsSeen, teachIsUnlocked, maybeShowTeachCards, openTeachCard, closeTeachCard, showCodex, renderCodex, teachDemoHTML, shareGame, shareHelp, openPauseMenu, closePauseMenu };
+  save, TEACH_CARDS, teachIsSeen, teachIsUnlocked, maybeShowTeachCards, openTeachCard, closeTeachCard, showCodex, renderCodex, teachDemoHTML, shareGame, shareHelp, openPauseMenu, closePauseMenu,
+  sndBite, sndWin, sndStar, sndChime, sndUnlock, sndIce, sndReveal, sndThunk, sndSweep, comboState: ()=> ({ idx: comboIdx, lastPopAt }) };
 </script>
 <script>
 /* ================= 加载页进度 =================
@@ -3943,6 +4133,8 @@ window.__shopgame = { G, PALETTE, GRID_ROWS, buildGrid, computeDefs, getLevel, s
     if(completeShown) return; completeShown = true;
     if(pct) pct.textContent = "100%";
     if(tip) tip.textContent = "开店啦！";
+    /* 开店风铃：进店这一刻轻轻响一声（没等到手势时主脚本会挂起，手势一到补响） */
+    try{ if(window.__shopgame && window.__shopgame.sndChime) window.__shopgame.sndChime(); }catch(e){}
     var el = document.getElementById("loadingScreen");
     setTimeout(function(){
       el.classList.add("done");
